@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -43,6 +44,12 @@ var (
 )
 
 type Service[U comparable] struct {
+	// mu guards the user maps below. Added by the milou fork: upstream
+	// only built these once at construction, but milou calls UpdateUsers
+	// at runtime for hot reload, racing the per-connection reader in
+	// NewConnection and the alterId ticker. UpdateUsers / the ticker
+	// take the write lock; NewConnection snapshots under the read lock.
+	mu                   sync.RWMutex
 	userKey              map[U][16]byte
 	userIdCipher         map[U]cipher.Block
 	replayFilter         replay.Filter
@@ -103,11 +110,13 @@ func (s *Service[U]) UpdateUsers(userList []U, userIdList []string, alterIdList 
 			userAlterIds[user] = alterIds
 		}
 	}
+	s.mu.Lock()
 	s.userKey = userKeyMap
 	s.userIdCipher = userIdCipherMap
 	s.alterIds = userAlterIds
 	s.alterIdUpdateTime = make(map[U]int64)
-	s.generateLegacyKeys()
+	s.generateLegacyKeys() // locked helper — caller holds s.mu
+	s.mu.Unlock()
 	return nil
 }
 
@@ -136,10 +145,16 @@ func (s *Service[U]) loopGenerateLegacyKeys() {
 			return
 		case <-s.alterIdUpdateTask.C:
 		}
+		s.mu.Lock()
 		s.generateLegacyKeys()
+		s.mu.Unlock()
 	}
 }
 
+// generateLegacyKeys rebuilds the alterId lookup tables. It is a locked
+// helper: every caller (UpdateUsers, loopGenerateLegacyKeys) must hold
+// s.mu — it reads s.alterIds/s.alterIdUpdateTime and writes
+// s.alterIdUpdateTime/s.alterIdMap without taking the lock itself.
 func (s *Service[U]) generateLegacyKeys() {
 	nowSec := s.time().Unix()
 	endSec := nowSec + CacheDurationSeconds
@@ -171,8 +186,20 @@ func (s *Service[U]) generateLegacyKeys() {
 func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
 	const headerLenBufferLen = 2 + CipherOverhead
 	const aeadMinHeaderLen = 16 + headerLenBufferLen + 8 + CipherOverhead + 42
+
+	// milou fork: snapshot the user maps under the read lock. UpdateUsers
+	// (called at runtime for hot reload) rebuilds and atomically swaps
+	// each map, so a snapshot is a consistent immutable view — used
+	// lock-free for the rest of this connection's handshake.
+	s.mu.RLock()
+	userKeys := s.userKey
+	idCiphers := s.userIdCipher
+	alterIds := s.alterIds
+	alterIdMap := s.alterIdMap
+	s.mu.RUnlock()
+
 	minHeaderLen := aeadMinHeaderLen
-	if len(s.alterIds) > 0 {
+	if len(alterIds) > 0 {
 		minHeaderLen = 16 + 38
 	}
 
@@ -198,7 +225,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	var decodedId [16]byte
 	var user U
 	var found bool
-	for currUser, userIdBlock := range s.userIdCipher {
+	for currUser, userIdBlock := range idCiphers {
 		userIdBlock.Decrypt(decodedId[:], authId)
 		timestamp := int64(binary.BigEndian.Uint64(decodedId[:]))
 		checksum := binary.BigEndian.Uint32(decodedId[12:])
@@ -220,7 +247,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	var legacyTimestamp uint64
 	if !found {
 		copy(decodedId[:], authId)
-		if currUser, loaded := s.alterIdMap[decodedId]; loaded {
+		if currUser, loaded := alterIdMap[decodedId]; loaded {
 			found = true
 			legacyProtocol = true
 			user = currUser.User
@@ -232,7 +259,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	}
 
 	ctx = auth.ContextWithUser(ctx, user)
-	cmdKey := s.userKey[user]
+	cmdKey := userKeys[user]
 	var headerReader io.Reader
 	var headerBuffer []byte
 
@@ -247,7 +274,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
-		userKey := s.userKey[user]
+		userKey := userKeys[user]
 		headerReader = NewStreamReader(reader, userKey[:], timeHash.Sum(nil))
 		headerBuffer = make([]byte, 38)
 		_, err = io.ReadFull(headerReader, headerBuffer)

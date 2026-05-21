@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing/common/auth"
@@ -19,6 +20,11 @@ import (
 )
 
 type Service[T comparable] struct {
+	// mu guards userMap/userFlow. Added by the milou fork: upstream
+	// built them once at construction, but milou calls UpdateUsers at
+	// runtime for hot reload, racing the NewConnection reader. UpdateUsers
+	// takes the write lock; NewConnection snapshots under the read lock.
+	mu       sync.RWMutex
 	userMap  map[[16]byte]T
 	userFlow map[T]string
 	logger   logger.Logger
@@ -48,21 +54,30 @@ func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowLi
 		userMap[userID] = userName
 		userFlowMap[userName] = userFlowList[i]
 	}
+	s.mu.Lock()
 	s.userMap = userMap
 	s.userFlow = userFlowMap
+	s.mu.Unlock()
 }
 
 func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	// milou fork: snapshot the user maps under the read lock — UpdateUsers
+	// swaps them at runtime for hot reload (see the struct comment).
+	s.mu.RLock()
+	users := s.userMap
+	userFlows := s.userFlow
+	s.mu.RUnlock()
+
 	request, err := ReadRequest(conn)
 	if err != nil {
 		return err
 	}
-	user, loaded := s.userMap[request.UUID]
+	user, loaded := users[request.UUID]
 	if !loaded {
 		return E.New("unknown UUID: ", uuid.FromBytesOrNil(request.UUID[:]))
 	}
 	ctx = auth.ContextWithUser(ctx, user)
-	userFlow := s.userFlow[user]
+	userFlow := userFlows[user]
 	if request.Flow == FlowVision && request.Command == vmess.NetworkUDP {
 		return E.New(FlowVision, " flow does not support UDP")
 	} else if request.Flow != userFlow {
